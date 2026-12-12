@@ -17,6 +17,8 @@
 package org.springframework.web.reactive.resource;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,11 +29,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.core.io.buffer.DataBuffer;
@@ -267,6 +271,63 @@ public class ResourceWebHandlerTests {
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E" + secretPath, handler);
+	}
+
+	@Test  // CVE-2024-38819
+	public void testInvalidEncodedPath() throws Exception {
+
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(Mono.just(resource));
+
+		ResourceWebHandler handler = new ResourceWebHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.afterPropertiesSet();
+
+		// Encoded "../"
+		testInvalidPath("%2E%2E%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("%2E%2E%2F%2E%2E%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("test%2F..%2F..%2Ftestsecret/secret.txt", handler);
+
+		// Double encoded "../"
+		testInvalidPath("%252E%252E%252Ftestsecret/secret.txt", handler);
+		testInvalidPath("%252E%252E%252F%252E%252E%252Ftestsecret/secret.txt", handler);
+
+		// Encoded "//" ahead of "../": StringUtils#cleanPath cancels the ".." against
+		// the empty path segment, while the file system does not
+		testInvalidPath("%2F%2F..%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("test%2F%2F..%2F..%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E/testsecret/secret.txt", handler);
+	}
+
+	@Test  // CVE-2024-38819
+	public void testPathTraversalThroughSymbolicLink(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(UTF_8));
+		Path linkedFolder = Files.createDirectory(temporaryFolder.resolve("linked"));
+		Files.write(linkedFolder.resolve("linked.txt"), "linked".getBytes(UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.createSymbolicLink(locationFolder.resolve("link"), linkedFolder);
+
+		ResourceWebHandler handler = new ResourceWebHandler();
+		handler.setLocations(Collections.singletonList(new FileSystemResource(locationFolder.toString() + "/")));
+		handler.afterPropertiesSet();
+
+		// A resource reached through the symbolic link is still served
+		MockServerWebExchange exchange = MockServerWebExchange.from(MockServerHttpRequest.get(""));
+		setPathWithinHandlerMapping(exchange, "link/linked.txt");
+		handler.handle(exchange).block(TIMEOUT);
+		assertResponseBody(exchange, "linked");
+
+		// StringUtils#cleanPath cancels "link/.." while the file system resolves
+		// the ".." against the link target, escaping the location
+		testInvalidPath("link/../secret.txt", handler);
+		testInvalidPath("link/%2E%2E/secret.txt", handler);
+		testInvalidPath("link/%252E%252E/secret.txt", handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceWebHandler handler) {

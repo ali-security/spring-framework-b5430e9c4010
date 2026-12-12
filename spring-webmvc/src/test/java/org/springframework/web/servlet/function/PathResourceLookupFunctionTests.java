@@ -17,13 +17,18 @@
 package org.springframework.web.servlet.function;
 
 import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Optional;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.web.testfixture.servlet.MockHttpServletRequest;
 
@@ -88,6 +93,57 @@ public class PathResourceLookupFunctionTests {
 
 		Optional<Resource> result = function.apply(request);
 		assertThat(result.isPresent()).isFalse();
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsEncodedPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(request("/resources/response.txt"))).isPresent();
+
+		// Encoded "//../": StringUtils#cleanPath cancels the ".." against the empty
+		// path segment, while the file system does not, escaping the location
+		assertThat(function.apply(request("/resources/%252F%252F..%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%252F%252F%252E%252E%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%2F%2F%2E%2E%2Fsecret.txt"))).isEmpty();
+
+		// Encoded and double encoded "../"
+		assertThat(function.apply(request("/resources/%2E%2E%2Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%252E%252E%252Fsecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%2E%2E%2F%2E%2E%2Fsecret.txt"))).isEmpty();
+	}
+
+	@Test  // CVE-2024-38819
+	public void rejectsPathTraversalThroughSymbolicLink(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path linkedFolder = Files.createDirectory(temporaryFolder.resolve("linked"));
+		Files.write(linkedFolder.resolve("linked.txt"), "linked".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.createSymbolicLink(locationFolder.resolve("link"), linkedFolder);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A resource reached through the symbolic link is still served
+		assertThat(function.apply(request("/resources/link/linked.txt"))).isPresent();
+
+		// StringUtils#cleanPath cancels "link/.." while the file system resolves
+		// the ".." against the link target, escaping the location
+		assertThat(function.apply(request("/resources/link/%2E%2E/secret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/link/%2e%2e/secret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/link/../secret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/link/%252E%252E/secret.txt"))).isEmpty();
+	}
+
+	private ServerRequest request(String requestUri) {
+		return new DefaultServerRequest(
+				new MockHttpServletRequest("GET", requestUri), Collections.emptyList());
 	}
 
 	@Test

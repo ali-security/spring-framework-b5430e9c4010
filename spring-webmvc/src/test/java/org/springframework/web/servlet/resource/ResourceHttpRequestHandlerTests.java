@@ -17,6 +17,9 @@
 package org.springframework.web.servlet.resource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,8 +30,10 @@ import javax.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpMethod;
@@ -340,6 +345,65 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E" + secretPath, handler);
+	}
+
+	@Test  // CVE-2024-38819
+	public void testInvalidEncodedPath() throws Exception {
+
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(resource);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// Encoded "../"
+		testInvalidPath("%2E%2E%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("%2E%2E%2F%2E%2E%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("test%2F..%2F..%2Ftestsecret/secret.txt", handler);
+
+		// Double encoded "../"
+		testInvalidPath("%252E%252E%252Ftestsecret/secret.txt", handler);
+		testInvalidPath("%252E%252E%252F%252E%252E%252Ftestsecret/secret.txt", handler);
+
+		// Encoded "//" ahead of "../": StringUtils#cleanPath cancels the ".." against
+		// the empty path segment, while the file system does not
+		testInvalidPath("%2F%2F..%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("test%2F%2F..%2F..%2Ftestsecret/secret.txt", handler);
+		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E/testsecret/secret.txt", handler);
+	}
+
+	@Test  // CVE-2024-38819
+	public void testPathTraversalThroughSymbolicLink(@TempDir Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path linkedFolder = Files.createDirectory(temporaryFolder.resolve("linked"));
+		Files.write(linkedFolder.resolve("linked.txt"), "linked".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.createSymbolicLink(locationFolder.resolve("link"), linkedFolder);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new FileSystemResource(locationFolder.toString() + "/")));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// A resource reached through the symbolic link is still served
+		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, "link/linked.txt");
+		handler.handleRequest(this.request, this.response);
+		assertThat(this.response.getStatus()).isEqualTo(HttpStatus.OK.value());
+		assertThat(this.response.getContentAsString()).isEqualTo("linked");
+
+		// StringUtils#cleanPath cancels "link/.." while the file system resolves
+		// the ".." against the link target, escaping the location
+		testInvalidPath("link/../secret.txt", handler);
+		testInvalidPath("link/%2E%2E/secret.txt", handler);
+		testInvalidPath("link/%252E%252E/secret.txt", handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceHttpRequestHandler handler) throws Exception {
